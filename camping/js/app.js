@@ -88,6 +88,7 @@ let state = {
   activeRsvp:       'all',  // 'all' | 'Confirmed' | 'Tentative' | 'Out'
   weather:          null,   // cached forecast/climate (null until fetched)
   loaded:           false,
+  live:             false,  // true only while the SERVER has confirmed the data (never from cache)
 };
 
 // Track which entry is being edited (id, or null for new)
@@ -96,19 +97,68 @@ const editing = {
 };
 
 // ── Firestore sync ───────────────────────────────────────────
-// merge:true — Firestore preserves any fields the client doesn't
-// touch. This protects legacy data and any keys added by a newer
-// client version from being wiped by an older tab.
-function syncToFirestore() {
-  const payload = {
-    campers:          state.campers,
-    siteReservations: state.siteReservations,
-    potluck:          state.potluck,
-    tshirts:          state.tshirts,
-    itinerary:        state.itinerary,
-  };
-  postBackup(payload); // fire-and-forget mirror to Google Sheets
-  return TRIP_DOC.set(payload, { merge: true });
+// SAFETY MODEL (added after the 2026-11-22 wipe, when a phone with a bad
+// connection made the site write EMPTY lists over the real trip data):
+//
+//  1. Nothing is written until the SERVER has confirmed the data
+//     (state.live). A cached "document doesn't exist" snapshot from an
+//     offline phone used to be mistaken for "no document yet".
+//  2. The browser never auto-creates an empty document.
+//  3. A save writes only the ONE list that changed, so a problem in one
+//     tab can never blank the other lists.
+//  4. A save that would take a list from 2+ entries to none is refused.
+//     (Deleting is one entry at a time, so this only trips on a bug.)
+//  5. Every write that passes those checks is still mirrored to the
+//     Google Sheets backup, exactly as before.
+//
+// NOTE: merge:true does NOT merge inside a list — a list is always
+// replaced whole. That is why rules 3 and 4 matter.
+const LISTS = ['campers', 'siteReservations', 'potluck', 'tshirts', 'itinerary'];
+let lastServerLists = null;   // JSON of the lists as last confirmed by the server
+
+function fullPayload() {
+  const p = {};
+  LISTS.forEach(k => { p[k] = state[k]; });
+  return p;
+}
+
+// Call at the top of every handler that changes data. Returns false (and
+// tells the user, leaving any open form untouched) if we aren't connected
+// to the live data right now.
+function requireLive() {
+  if (state.live) return true;
+  alert('Still connecting to the shared trip data. Wait until the top bar says "Live", then try again. Nothing was changed.');
+  return false;
+}
+
+function rollbackToServer() {
+  if (!lastServerLists) return;
+  const s = JSON.parse(lastServerLists);
+  LISTS.forEach(k => { state[k] = Array.isArray(s[k]) ? s[k] : []; });
+  renderAll();
+}
+
+// `changed` = the list name(s) this save touched, e.g. syncToFirestore('potluck')
+function syncToFirestore(...changed) {
+  if (!state.live) { setSyncStatus('connecting'); return Promise.resolve(); }
+  const server  = lastServerLists ? JSON.parse(lastServerLists) : {};
+  const payload = {};
+  for (const k of changed) {
+    if (!LISTS.includes(k)) continue;
+    if (state[k].length === 0 && (server[k] || []).length > 1) {
+      console.error('Refused to empty list:', k);
+      alert('Safety stop: that change would have erased the whole "' + k + '" list, so it was blocked. Nothing was lost. The saved data has been reloaded.');
+      rollbackToServer();
+      return Promise.resolve();
+    }
+    payload[k] = state[k];
+  }
+  if (!Object.keys(payload).length) return Promise.resolve();
+  postBackup(fullPayload()); // fire-and-forget mirror to Google Sheets (full state)
+  return TRIP_DOC.set(payload, { merge: true }).catch(err => {
+    setSyncStatus('error');
+    console.error('Firestore write failed:', err);
+  });
 }
 
 // Mirror writes to a Google Sheets backup (Apps Script Web App).
@@ -177,29 +227,35 @@ function migrateLegacyShape(data) {
 function initFirestore() {
   setSyncStatus('connecting');
   TRIP_DOC.onSnapshot(
+    { includeMetadataChanges: true },
     snap => {
-      setSyncStatus('live');
-      if (snap.exists) {
-        const data             = snap.data();
-        state.campers          = Array.isArray(data.campers)          ? data.campers          : [];
-        state.siteReservations = Array.isArray(data.siteReservations) ? data.siteReservations : [];
-        state.potluck          = Array.isArray(data.potluck)          ? data.potluck          : [];
-        state.tshirts          = Array.isArray(data.tshirts)          ? data.tshirts          : [];
-        state.itinerary        = Array.isArray(data.itinerary)        ? data.itinerary        : [];
-
-        if (migrateLegacyShape(data)) {
-          // Save migrated data back — uses merge so legacy keys stay
-          // in place as a backup until we explicitly remove them.
-          syncToFirestore();
-        }
-      } else {
-        // No document yet — initialize an empty one.
-        syncToFirestore();
+      // A snapshot served from the local cache is NOT the real data: this
+      // app has no offline cache, so when a phone can't reach Firestore the
+      // SDK reports "document doesn't exist" from an empty cache. Treating
+      // that as real is what wiped the trip. Ignore it, block edits, wait.
+      if (snap.metadata.fromCache) {
+        state.live = false;
+        setSyncStatus(state.loaded ? 'error' : 'connecting');
+        return;
       }
+
+      state.live = true;
+      setSyncStatus('live');
+      const data = snap.exists ? snap.data() : {};
+      LISTS.forEach(k => { state[k] = Array.isArray(data[k]) ? data[k] : []; });
+      lastServerLists = JSON.stringify(fullPayload());
+
+      // One-time migration of pre-redesign data (legacy docs only).
+      if (snap.exists && migrateLegacyShape(data)) {
+        syncToFirestore('campers', 'siteReservations');
+      }
+      // No document at all (server-confirmed): just show empty lists. The
+      // first real save creates it. We never create an empty one ourselves.
+
       state.loaded = true;
       renderAll();
     },
-    err => { setSyncStatus('error'); console.error('Firestore error:', err); }
+    err => { state.live = false; setSyncStatus('error'); console.error('Firestore error:', err); }
   );
 }
 
@@ -523,11 +579,12 @@ function renderCampers() {
 }
 
 function deleteCamper(camperId) {
+  if (!requireLive()) return;
   const c = state.campers.find(x => x.id === camperId);
   if (!c) return;
   if (!confirm(`Remove ${c.name} from the trip?`)) return;
   state.campers = state.campers.filter(x => x.id !== camperId);
-  syncToFirestore();
+  syncToFirestore('campers');
 }
 
 function openCamperModal(camperId) {
@@ -548,6 +605,7 @@ function openCamperModal(camperId) {
 }
 
 function saveCamper() {
+  if (!requireLive()) return;
   const name      = getField('camperName').trim();
   const adults    = parseInt(getField('camperAdults', '1')) || 1;
   const kids      = parseInt(getField('camperKids',   '0')) || 0;
@@ -568,7 +626,7 @@ function saveCamper() {
   } else {
     state.campers.push({ id: uid(), ...record });
   }
-  syncToFirestore();
+  syncToFirestore('campers');
   closeModal('camperModal');
 }
 
@@ -630,6 +688,7 @@ function startEditSiteUser(resId, siteIdx) {
 }
 
 function saveSiteUser(resId, siteIdx) {
+  if (!requireLive()) return;
   const row = document.querySelector(`[data-res-id="${resId}"][data-site-idx="${siteIdx}"]`);
   if (!row) return;
   const input = row.querySelector('.res-site-input');
@@ -638,15 +697,16 @@ function saveSiteUser(resId, siteIdx) {
   if (!res || !res.sites[siteIdx]) return;
   res.sites[siteIdx].usedBy = input.value.trim();
   renderSiteReservations();
-  syncToFirestore();
+  syncToFirestore('siteReservations');
 }
 
 function deleteReservation(resId) {
+  if (!requireLive()) return;
   const res = state.siteReservations.find(r => r.id === resId);
   if (!res) return;
   if (!confirm(`Delete reservation by ${res.reservedBy}?`)) return;
   state.siteReservations = state.siteReservations.filter(r => r.id !== resId);
-  syncToFirestore();
+  syncToFirestore('siteReservations');
 }
 
 function openReservationModal(resId) {
@@ -663,6 +723,7 @@ function openReservationModal(resId) {
 }
 
 function saveReservation() {
+  if (!requireLive()) return;
   const reservedBy  = document.getElementById('resOwner').value.trim();
   const siteNumsRaw = document.getElementById('resSiteNums').value.trim();
   const arrival     = document.getElementById('resArrival').value;
@@ -691,7 +752,7 @@ function saveReservation() {
     const sites = requested.map(siteNum => ({ siteNum, usedBy: '' }));
     state.siteReservations.push({ id: uid(), reservedBy, sites, arrival, departure, note });
   }
-  syncToFirestore();
+  syncToFirestore('siteReservations');
   closeModal('reservationModal');
 }
 
@@ -768,6 +829,7 @@ function openItineraryModal(dayId) {
 }
 
 function saveItinerary() {
+  if (!requireLive()) return;
   const day        = getField('itDay').trim();
   const date       = getField('itDate').trim();
   const title      = getField('itTitle').trim();
@@ -785,16 +847,17 @@ function saveItinerary() {
   } else {
     state.itinerary.push({ id: uid(), day, date, title, activities });
   }
-  syncToFirestore();
+  syncToFirestore('itinerary');
   closeModal('itineraryModal');
 }
 
 function deleteItinerary(dayId) {
+  if (!requireLive()) return;
   const d = state.itinerary.find(x => x.id === dayId);
   if (!d) return;
   if (!confirm(`Remove "${d.title || d.date || 'this day'}" from the itinerary?`)) return;
   state.itinerary = state.itinerary.filter(x => x.id !== dayId);
-  syncToFirestore();
+  syncToFirestore('itinerary');
 }
 
 // ── Trails ───────────────────────────────────────────────────
@@ -870,11 +933,12 @@ function renderPotluck() {
 }
 
 function deletePotluck(id) {
+  if (!requireLive()) return;
   const entry = state.potluck.find(p => p.id === id);
   if (!entry) return;
   if (!confirm(`Remove ${entry.name}'s entry from the potluck?`)) return;
   state.potluck = state.potluck.filter(p => p.id !== id);
-  syncToFirestore();
+  syncToFirestore('potluck');
 }
 
 function openPotluckModal(id) {
@@ -890,6 +954,7 @@ function openPotluckModal(id) {
 }
 
 function savePotluck() {
+  if (!requireLive()) return;
   const name     = getField('potluckName').trim();
   const dish     = getField('potluckDish').trim();
   const category = getField('potluckCategory', 'main');
@@ -903,7 +968,7 @@ function savePotluck() {
   } else {
     state.potluck.push({ id: uid(), name, dish, category, note });
   }
-  syncToFirestore();
+  syncToFirestore('potluck');
   closeModal('potluckModal');
 }
 
@@ -944,11 +1009,12 @@ function renderTshirts() {
 }
 
 function deleteTshirt(id) {
+  if (!requireLive()) return;
   const entry = state.tshirts.find(t => t.id === id);
   if (!entry) return;
   if (!confirm(`Remove ${entry.name}'s shirt order?`)) return;
   state.tshirts = state.tshirts.filter(t => t.id !== id);
-  syncToFirestore();
+  syncToFirestore('tshirts');
 }
 
 function openTshirtModal(id) {
@@ -964,6 +1030,7 @@ function openTshirtModal(id) {
 }
 
 function saveTshirt() {
+  if (!requireLive()) return;
   const name = getField('tshirtName').trim();
   const size = getField('tshirtSize', 'M');
   const qty  = getField('tshirtQty', '1');
@@ -976,7 +1043,7 @@ function saveTshirt() {
   } else {
     state.tshirts.push({ id: uid(), name, size, qty: Number(qty), note });
   }
-  syncToFirestore();
+  syncToFirestore('tshirts');
   closeModal('tshirtModal');
 }
 

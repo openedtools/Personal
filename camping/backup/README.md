@@ -67,13 +67,42 @@ icon → New version → Deploy).
 
 ## How to restore from a snapshot
 
-If Firestore data is lost or corrupted:
+If Firestore data is lost or corrupted (this happened on 2026-11-22):
 
-1. Open the **Snapshots** tab.
-2. Find the row at the time you want to restore to.
-3. Copy the JSON in column B.
-4. In Firebase Console → Firestore Database → `trips/thanksgiving-2026`,
-   paste the fields back in (or use the Firebase CLI / a small script).
+1. Open the **Snapshots** tab and find the last row *before* things went
+   wrong. Check the timestamps; a wiped state shows up as a tiny row
+   (`{"campers":[],...}`), so the row just above it is the one you want.
+2. Copy the JSON from column B into a file, e.g. `snapshot.json`.
+3. Run (needs only Python 3, no installs):
 
-Or — easier — open the live mirror tabs (Campers, Reservations, etc.)
-and re-enter the data manually on the site.
+   ```
+   python3 camping/backup/restore_snapshot.py snapshot.json --dry-run   # look first
+   python3 camping/backup/restore_snapshot.py snapshot.json             # restore
+   ```
+
+   It only writes into an *empty* document by default (it will refuse to
+   overwrite entries people have re-entered; add `--force` if you really
+   mean to), rejects the write if anyone saved in the meantime, and reads
+   the document back to verify it matches.
+
+Manual alternative: Firebase Console -> Firestore -> `trips/thanksgiving-2026`
+and paste the fields back in.
+
+## Why the site can no longer wipe the data (and the backup still works)
+
+The wipe on 2026-11-22 happened because a phone that couldn't reach
+Firestore was told "document doesn't exist" by the SDK's empty offline
+cache, and the old page treated that as "first run" and saved empty lists
+over the real data. The page now: ignores cached snapshots, only writes
+after the *server* has confirmed the data, writes only the one list that
+changed, refuses any save that would empty a list of 2+ entries, and never
+creates an empty document on its own. Every write that passes those checks
+is still mirrored to this Sheet exactly as before.
+
+Optional extras (need a manual paste, nothing is required for the site):
+- `apps-script.gs`: re-paste into Extensions -> Apps Script and redeploy
+  (Deploy -> Manage deployments -> New version) so an all-empty payload can
+  never blank the live mirror tabs. (Snapshots still logs it.)
+- `firestore.rules`: the same "never empty a list" rule enforced on the
+  server, which also protects against phones still running the old page.
+  Use the Rules Playground to simulate an update before you Publish.

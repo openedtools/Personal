@@ -28,43 +28,51 @@ function doPost(e) {
   const p  = body.payload || {};
   const ts = body.ts || new Date().toISOString();
 
-  _writeTable(ss, 'Campers',
-    ['name','adults','kids','setup','arrival','departure','note'],
-    p.campers);
+  // SAFETY: an all-empty payload (e.g. a phone that never reached the
+  // database) must never blank the live mirror tabs. It is still logged
+  // to Snapshots below so the history stays complete and honest.
+  const allEmpty = ['campers', 'siteReservations', 'potluck', 'tshirts', 'itinerary']
+    .every(function (k) { return !(p[k] && p[k].length); });
 
-  _writeTable(ss, 'Reservations',
-    ['reservedBy','sites_csv','arrival','departure','note','sites_json'],
-    (p.siteReservations || []).map(function (r) {
-      return {
-        reservedBy: r.reservedBy,
-        sites_csv:  (r.sites || [])
-          .map(function (s) { return s.siteNum + (s.usedBy ? ' (' + s.usedBy + ')' : ''); })
-          .join(', '),
-        arrival:    r.arrival,
-        departure:  r.departure,
-        note:       r.note,
-        sites_json: JSON.stringify(r.sites || []),
-      };
-    }));
+  if (!allEmpty) {
+    _writeTable(ss, 'Campers',
+      ['name','adults','kids','setup','arrival','departure','note'],
+      p.campers);
 
-  _writeTable(ss, 'Potluck',
-    ['name','dish','category','note'],
-    p.potluck);
+    _writeTable(ss, 'Reservations',
+      ['reservedBy','sites_csv','arrival','departure','note','sites_json'],
+      (p.siteReservations || []).map(function (r) {
+        return {
+          reservedBy: r.reservedBy,
+          sites_csv:  (r.sites || [])
+            .map(function (s) { return s.siteNum + (s.usedBy ? ' (' + s.usedBy + ')' : ''); })
+            .join(', '),
+          arrival:    r.arrival,
+          departure:  r.departure,
+          note:       r.note,
+          sites_json: JSON.stringify(r.sites || []),
+        };
+      }));
 
-  _writeTable(ss, 'T-Shirts',
-    ['name','size','qty','note'],
-    p.tshirts);
+    _writeTable(ss, 'Potluck',
+      ['name','dish','category','note'],
+      p.potluck);
 
-  _writeTable(ss, 'Itinerary',
-    ['day','date','title','activities'],
-    (p.itinerary || []).map(function (d) {
-      return {
-        day:        d.day,
-        date:       d.date,
-        title:      d.title,
-        activities: (d.activities || []).join(' • '),
-      };
-    }));
+    _writeTable(ss, 'T-Shirts',
+      ['name','size','qty','note'],
+      p.tshirts);
+
+    _writeTable(ss, 'Itinerary',
+      ['day','date','title','activities'],
+      (p.itinerary || []).map(function (d) {
+        return {
+          day:        d.day,
+          date:       d.date,
+          title:      d.title,
+          activities: (d.activities || []).join(' • '),
+        };
+      }));
+  }
 
   // Append-only history — one row per write, full JSON.
   let hist = ss.getSheetByName('Snapshots');
